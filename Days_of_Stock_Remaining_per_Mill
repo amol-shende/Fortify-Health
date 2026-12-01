@@ -1,0 +1,47 @@
+
+with deduplicate as (SELECT
+    report_id,
+    UPPER(TRIM(mill_id)) AS mill_id,
+    FORMAT_DATE('%Y-%m-%d', report_date) AS report_dt,
+    closing_stock_kg,
+    used_kg,
+    FORMAT_TIMESTAMP('%Y-%m-%d %H:%M:%S', submitted_at) AS submitted_ts
+  FROM `fortifyhealth.premixdb.daily_stock_report_ext`
+  WHERE format_date('%Y-%m-%d', report_date) IS NOT NULL
+  QUALIFY ROW_NUMBER() OVER(PARTITION BY UPPER(TRIM(mill_id)),FORMAT_DATE('%Y-%m-%d', report_date)
+  ORDER BY FORMAT_TIMESTAMP('%Y-%m-%d %H:%M:%S', submitted_at) DESC, report_id DESC) = 1
+  ),
+  rolling_usage as (
+    select report_id,
+    mill_id,
+    report_dt as latest_report_date,
+    closing_stock_kg as latest_closing_stock_kg,
+    used_kg as latest_daily_used_kg,
+    ROUND(
+    AVG(used_kg) OVER(PARTITION BY mill_id ORDER BY report_dt 
+    ROWS BETWEEN 6 PRECEDING AND CURRENT ROW),2) AS avg_7d_used_kg
+    FROM deduplicate
+    QUALIFY ROW_NUMBER() OVER(
+      PARTITION BY mill_id 
+      ORDER BY report_dt DESC
+    ) = 1
+  )
+SELECT
+  m.mill_id,
+  m.mill_name,
+  m.state,
+  m.district,
+  r.latest_report_date,
+  ROUND(r.latest_closing_stock_kg, 2) AS closing_stock_kg,
+  ROUND(r.avg_7d_used_kg, 2) AS avg_7d_used_kg,
+  ROUND(SAFE_DIVIDE(r.latest_closing_stock_kg, r.avg_7d_used_kg), 1) AS days_of_stock_remaining,
+  CASE
+    WHEN SAFE_DIVIDE(r.latest_closing_stock_kg, r.avg_7d_used_kg) < 7 THEN 'Critical (< 7 days)'
+    WHEN SAFE_DIVIDE(r.latest_closing_stock_kg, r.avg_7d_used_kg) < 15 THEN 'Low (7–14 days)'
+    ELSE 'Healthy (15+ days)'
+  END AS stock_status
+FROM fortifyhealth.premixdb.mills AS m
+LEFT JOIN rolling_usage AS r
+  ON UPPER(TRIM(m.mill_id)) = r.mill_id
+ORDER BY days_of_stock_remaining ASC
+ ;
